@@ -578,6 +578,19 @@ async function buildBaseArgs(
     args.push('--add-header', `Referer:${config.ytDlpReferer}`)
   } else if (pageUrl && isHanimeTvUrl(pageUrl)) {
     args.push('--add-header', 'Referer:https://hanime.tv/')
+  } else if (pageUrl && !hanimeFamily && !config.ytDlpCustomArgs.some((a) => /^--(referer|add-header)/.test(a))) {
+    // Some CDNs (e.g. RedTube) answer 410 to media requests without a Referer; yt-dlp then
+    // retries every fragment and never fails, leaving the job stuck at 0%.
+    try {
+      args.push('--referer', `${new URL(pageUrl).origin}/`)
+    } catch {
+      /* invalid URL: skip */
+    }
+  }
+
+  if (!hanimeFamily) {
+    // Fail fast instead of hanging forever on silent sockets / dead fragments.
+    args.push('--socket-timeout', '30', '--abort-on-unavailable-fragments')
   }
 
   // Apply resolved proxy.

@@ -12,6 +12,85 @@ export interface StorageProvider {
   getStreamUrl(key: string): Promise<string>
 }
 
+
+const TUS_CHUNK = 6 * 1024 * 1024
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * Minimal TUS resumable upload for Supabase Storage (6 MB chunks, per-chunk retry with
+ * offset resync). Hand-rolled because self-hosted storage returns a Location header without
+ * the /storage/v1 prefix (and with the internal port), which breaks stock tus clients — so the
+ * upload URL is rebuilt from the upload id instead of trusting Location.
+ */
+async function tusUpload(key: string, filePath: string, contentType: string): Promise<void> {
+  const fs = await import('node:fs')
+  const base = `${config.supabaseUrl.replace(/\/$/, '')}/storage/v1/upload/resumable`
+  const auth = {
+    authorization: `Bearer ${config.supabaseServiceKey}`,
+    apikey: config.supabaseServiceKey,
+    'Tus-Resumable': '1.0.0',
+  }
+  const b64 = (v: string) => Buffer.from(v).toString('base64')
+  const { size } = await fs.promises.stat(filePath)
+
+  const create = await fetch(base, {
+    method: 'POST',
+    headers: {
+      ...auth,
+      'Upload-Length': String(size),
+      'x-upsert': 'true',
+      'Upload-Metadata': [
+        `bucketName ${b64(config.supabaseBucket)}`,
+        `objectName ${b64(key)}`,
+        `contentType ${b64(contentType)}`,
+        `cacheControl ${b64('3600')}`,
+      ].join(','),
+    },
+  })
+  if (create.status !== 201) {
+    throw new Error(`Supabase TUS create failed: HTTP ${create.status} ${(await create.text()).slice(0, 200)}`)
+  }
+  const loc = create.headers.get('location') || ''
+  const id = loc.split('/').filter(Boolean).pop()
+  if (!id) throw new Error('Supabase TUS create returned no upload id')
+  const uploadUrl = `${base}/${id}`
+
+  const fh = await fs.promises.open(filePath, 'r')
+  try {
+    let offset = 0
+    let failures = 0
+    while (offset < size) {
+      const len = Math.min(TUS_CHUNK, size - offset)
+      const buf = Buffer.alloc(len)
+      await fh.read(buf, 0, len, offset)
+      try {
+        const res = await fetch(uploadUrl, {
+          method: 'PATCH',
+          headers: {
+            ...auth,
+            'Content-Type': 'application/offset+octet-stream',
+            'Upload-Offset': String(offset),
+          },
+          body: buf,
+          signal: AbortSignal.timeout(120_000),
+        })
+        if (res.status !== 204) throw new Error(`HTTP ${res.status} ${(await res.text()).slice(0, 200)}`)
+        offset = Number(res.headers.get('upload-offset') ?? offset + len)
+        failures = 0
+      } catch (err) {
+        if (++failures > 6) throw new Error(`Supabase TUS upload failed at ${offset}/${size}: ${(err as Error).message}`)
+        await sleep(Math.min(1000 * 2 ** failures, 20_000))
+        // Resync with the server's view of the offset before retrying.
+        const head = await fetch(uploadUrl, { method: 'HEAD', headers: auth }).catch(() => null)
+        const srv = head?.headers.get('upload-offset')
+        if (srv !== null && srv !== undefined) offset = Number(srv)
+      }
+    }
+  } finally {
+    await fh.close()
+  }
+}
+
 // Supabase Storage provider
 async function createSupabaseProvider(): Promise<StorageProvider> {
   const { createClient } = await import('@supabase/supabase-js')
@@ -45,15 +124,7 @@ async function createSupabaseProvider(): Promise<StorageProvider> {
 
   return {
     async upload(key, filePath, contentType) {
-      const fs = await import('node:fs')
-      const file = fs.createReadStream(filePath)
-      const { error: uploadError } = await supabase.storage
-        .from(config.supabaseBucket)
-        .upload(key, file, {
-          contentType,
-          upsert: true,
-        })
-      if (uploadError) throw uploadError
+      await tusUpload(key, filePath, contentType)
     },
     async delete(key) {
       const { error } = await supabase.storage.from(config.supabaseBucket).remove([key])
